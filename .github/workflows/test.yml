@@ -1,0 +1,50 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      - name: Add uv to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run tests
+        run: uv run --with pytest pytest tests/ -v
+
+      - name: Verify no DB files staged
+        run: |
+          if git ls-files | grep -E '\.db(-shm|-wal)?$'; then
+            echo "ERROR: database files committed to repo"
+            exit 1
+          fi
+
+      - name: Lint shell scripts
+        run: |
+          bash -n install
+          bash -n uninstall
+
+      - name: Lint plist template
+        run: |
+          tmp=$(mktemp)
+          sed -e 's|${AI_MEMORY_ROOT}|/tmp/ai-memory|g' \
+              -e "s|\${HOME}|$HOME|g" \
+              -e 's|${BUNDLE_ID}|com.example.ci|g' \
+              templates/launchd.plist.template > "$tmp"
+          plutil -lint "$tmp"
+
+      - name: Lint app bundle Info.plist template
+        run: |
+          tmp=$(mktemp)
+          sed -e 's|${BUNDLE_ID}|com.example.ci|g' \
+              "templates/AI Memory.app.template/Contents/Info.plist" > "$tmp"
+          plutil -lint "$tmp"
