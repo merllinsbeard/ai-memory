@@ -1,0 +1,3 @@
+#!/bin/sh
+# stub binary; this app exists only to host bundle id + icon for notifications
+exit 0

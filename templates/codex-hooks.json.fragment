@@ -1,0 +1,53 @@
+{
+  "SessionStart": [
+    {
+      "matcher": "startup|resume|clear",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/recall",
+          "timeout": 5
+        },
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/collect --quick",
+          "timeout": 10
+        }
+      ]
+    }
+  ],
+  "UserPromptSubmit": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/log-prompt",
+          "timeout": 5
+        }
+      ]
+    }
+  ],
+  "Stop": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/notify-turn-end",
+          "timeout": 30
+        }
+      ]
+    }
+  ],
+  "PostToolUse": [
+    {
+      "matcher": "apply_patch",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/format-after-edit",
+          "timeout": 30
+        }
+      ]
+    }
+  ]
+}

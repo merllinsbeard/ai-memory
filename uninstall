@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# ai-memory uninstaller — symmetric to install. Removes hooks, plist, and
+# app bundle; preserves runtime data (memory.db, logs/) so users don't lose
+# their session history. Pass --purge to also delete the runtime root.
+set -euo pipefail
+
+AI_MEMORY_ROOT="$HOME/.ai-memory"
+BUNDLE_ID="com.example.aimemory"
+PURGE=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root) AI_MEMORY_ROOT="$2"; shift 2 ;;
+    --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
+    --purge) PURGE=1; shift ;;
+    -h|--help)
+      cat <<EOF
+Usage: ./uninstall [--root PATH] [--bundle-id ID] [--purge]
+
+  --root PATH        Runtime root (default: \$HOME/.ai-memory)
+  --bundle-id ID     Bundle id used at install time (default: com.example.aimemory)
+  --purge            Also delete the runtime root and your memory.db (DESTRUCTIVE)
+
+By default, runtime data (memory.db, logs/, state/) is preserved so reinstall
+keeps your session history.
+EOF
+      exit 0
+      ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+say() { printf "\033[1;34m==>\033[0m %s\n" "$*"; }
+
+PLIST="$HOME/Library/LaunchAgents/${BUNDLE_ID}.collect.plist"
+APP="$HOME/Applications/AI Memory.app"
+
+# 1. Unload + remove launchd plist
+if [ -f "$PLIST" ]; then
+  say "Unloading launchd collector"
+  launchctl unload -w "$PLIST" 2>/dev/null || true
+  rm -f "$PLIST"
+fi
+
+# 2. Remove app bundle
+if [ -d "$APP" ]; then
+  say "Removing app bundle: $APP"
+  rm -rf "$APP"
+fi
+
+# 3. Strip hook entries from settings.json / hooks.json
+strip_hooks() {
+  local target="$1"
+  [ -f "$target" ] || return 0
+  cp "$target" "$target.bak.uninstall.$(date +%Y%m%d-%H%M%S)"
+  python3 - "$target" <<'PYEOF'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    data = json.load(f)
+container = data.get("hooks", data) if path.endswith("settings.json") else data
+for event in list(container.keys()):
+    blocks = container[event]
+    if not isinstance(blocks, list):
+        continue
+    cleaned = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            cleaned.append(block); continue
+        block["hooks"] = [
+            h for h in block.get("hooks", [])
+            if "ai-memory" not in (h.get("command") or "")
+        ]
+        if block["hooks"]:
+            cleaned.append(block)
+    if cleaned:
+        container[event] = cleaned
+    else:
+        del container[event]
+with open(path, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+print(f"cleaned: {path}")
+PYEOF
+}
+
+if [ -f "$HOME/.claude/settings.json" ]; then
+  say "Removing Claude hook entries"
+  strip_hooks "$HOME/.claude/settings.json"
+fi
+if [ -f "$HOME/.codex/hooks.json" ]; then
+  say "Removing Codex hook entries"
+  strip_hooks "$HOME/.codex/hooks.json"
+fi
+
+# 4. Optionally purge runtime root
+if [ "$PURGE" = "1" ]; then
+  say "Purging runtime root: $AI_MEMORY_ROOT (memory.db will be lost)"
+  if [ -L "$AI_MEMORY_ROOT" ]; then
+    rm "$AI_MEMORY_ROOT"
+  elif [ -d "$AI_MEMORY_ROOT" ]; then
+    rm -rf "$AI_MEMORY_ROOT"
+  fi
+else
+  echo "Runtime root preserved at: $AI_MEMORY_ROOT"
+  echo "  (delete manually with --purge if you want to wipe memory.db too)"
+fi
+
+echo
+echo "Uninstall complete."

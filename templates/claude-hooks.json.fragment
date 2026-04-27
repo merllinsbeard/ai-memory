@@ -1,0 +1,74 @@
+{
+  "SessionStart": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/recall",
+          "timeout": 5
+        },
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/collect --quick",
+          "timeout": 10
+        }
+      ]
+    }
+  ],
+  "UserPromptSubmit": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/log-prompt",
+          "timeout": 5
+        }
+      ]
+    }
+  ],
+  "Stop": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/notify-turn-end",
+          "timeout": 30
+        }
+      ]
+    }
+  ],
+  "Notification": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/notify-attention",
+          "timeout": 5
+        }
+      ]
+    }
+  ],
+  "SessionEnd": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/collect",
+          "timeout": 15
+        }
+      ]
+    }
+  ],
+  "PostToolUse": [
+    {
+      "matcher": "Write|Edit|MultiEdit",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${AI_MEMORY_ROOT}/bin/format-after-edit",
+          "timeout": 30
+        }
+      ]
+    }
+  ]
+}
