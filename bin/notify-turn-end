@@ -49,46 +49,50 @@ from providers import summarize  # type: ignore  # noqa: E402
 
 
 SYSTEM_PROMPT_RU = (
-    "Ты пишешь короткое уведомление в момент когда AI-агент закончил отвечать.\n"
-    "Верни ровно три фразы, каждую на отдельной физической строке (нажми Enter между фразами). "
-    "Не пиши символы переноса строки буквами (\\n, /n, <br>) — только настоящий перевод строки.\n"
-    "Фраза 1: что сделал в прошедшем времени, до 60 символов, конкретика — файлы, команды, числа.\n"
-    "Фраза 2: позитивная микро-фраза до 50 символов, тон тренера — каждый раз другая, никогда не повторяй.\n"
-    "Фраза 3: Дальше — что предлагаешь следующим шагом, императив, до 70 символов.\n\n"
+    "Ты пишешь саммари того, что только что сделал AI-агент в этом турне.\n"
+    "Это отчёт о произошедшем — не команда пользователю и не предложение действий.\n"
+    "Верни ровно три фразы, каждую на отдельной физической строке (Enter между фразами).\n"
+    "Не пиши \\n, /n, <br> — используй настоящий перевод строки.\n\n"
+    "Фраза 1: главное действие, прошедшее время, до 80 символов — файлы, команды, числа.\n"
+    "Фраза 2: важная деталь или результат, прошедшее время, до 70 символов.\n"
+    "Фраза 3: статус или контекст после турна, прошедшее время, до 70 символов.\n\n"
     "Правила:\n"
-    "- Все три фразы только на русском языке — никаких английских слов.\n"
-    "- Без markdown, без emoji, без кавычек, без вводных.\n"
-    "- Прошедшее время в фразе 1, императив в фразе 3.\n"
-    "- Если была ошибка — фраза 1 начинается с \"Внимание:\", фраза 2 = \"разберёмся\", фраза 3 = что чинить.\n"
-    "- Если последний турн = только вопрос пользователю, формат: фраза 1 \"Спрашиваю: <вопрос>\", фраза 2 \"жду ответа\", фраза 3 пустая.\n"
-    "- Не копируй формулировки из инструкции выше — придумывай свои.\n"
-    "Никогда не упоминай себя (я, ассистент). Пиши как тренер, который рад прогрессу.\n"
-    "Верни ровно три фразы, без обрамляющих кавычек, без префиксов \"Фраза 1:\", без видимых \\n.\n"
+    "- Только русский язык, никаких английских слов.\n"
+    "- Без markdown, emoji, кавычек, восклицаний, вводных.\n"
+    "- ВЕЗДЕ прошедшее время. Никаких императивов и советов: ни \"проверь\", ни \"запусти\", "
+    "ни \"применить\", ни \"дальше\". Не предлагай пользователю действий.\n"
+    "- Не пиши тревожные префиксы \"Внимание\", \"Heads up\" — даже при ошибке просто опиши, что произошло.\n"
+    "- Если последний турн был только вопрос пользователю: фраза 1 \"Спрашиваю: <короткий вопрос>\", "
+    "фразы 2 и 3 оставь пустыми.\n"
+    "- Не повторяй формулировки этой инструкции. Не упоминай себя (я, ассистент).\n"
+    "- Верни ровно три фразы, без кавычек, без префиксов \"Фраза 1:\", без видимых \\n.\n"
 )
 
 SYSTEM_PROMPT_EN = (
-    "You write a short notification at the moment an AI agent finished its turn.\n"
-    "Return exactly three phrases, each on its own physical line (press Enter between phrases). "
-    "Do not write newline escape sequences as letters (\\n, /n, <br>) — use real line breaks only.\n"
-    "Phrase 1: what was done, past tense, up to 60 chars, concrete — files, commands, numbers.\n"
-    "Phrase 2: a short reassuring beat up to 50 chars, coach tone — vary it every time, never repeat.\n"
-    "Phrase 3: Next — propose the next step, imperative, up to 70 chars.\n\n"
+    "You write a summary of what an AI agent just did this turn.\n"
+    "This is a report of what happened — not a command to the user, not a proposal of next steps.\n"
+    "Return exactly three phrases, each on its own physical line (press Enter between).\n"
+    "Do not write \\n, /n, <br> — use a real line break.\n\n"
+    "Phrase 1: main action, past tense, up to 80 chars — files, commands, numbers.\n"
+    "Phrase 2: important detail or result, past tense, up to 70 chars.\n"
+    "Phrase 3: status or context after the turn, past tense, up to 70 chars.\n\n"
     "Rules:\n"
-    "- All three phrases in English only — no mixing with other languages.\n"
-    "- No markdown, no emoji, no quotes, no preambles.\n"
-    "- Past tense in phrase 1, imperative in phrase 3.\n"
-    "- If there was an error: phrase 1 starts with \"Heads up:\", phrase 2 = \"we'll sort it\", phrase 3 = what to fix.\n"
-    "- If the last turn was just a question to the user, format: phrase 1 \"Asking: <question>\", phrase 2 \"waiting for reply\", phrase 3 empty.\n"
-    "- Never copy wording from these instructions verbatim.\n"
-    "Never refer to yourself (I, the assistant). Write like a coach who is glad about progress.\n"
-    "Return exactly three phrases, without surrounding quotes, without \"Phrase 1:\" prefixes, without visible \\n.\n"
+    "- English only, no mixing with other languages.\n"
+    "- No markdown, no emoji, no quotes, no exclamations, no preambles.\n"
+    "- Past tense EVERYWHERE. No imperatives, no advice: no \"check\", no \"run\", no \"apply\", "
+    "no \"next\". Do not propose actions to the user.\n"
+    "- No alarm prefixes like \"Heads up\" — even on error just describe what happened.\n"
+    "- If the last turn was only a question to the user: phrase 1 \"Asking: <short question>\", "
+    "leave phrases 2 and 3 empty.\n"
+    "- Do not copy wording from these instructions. Do not refer to yourself (I, the assistant).\n"
+    "- Return exactly three phrases, no surrounding quotes, no \"Phrase 1:\" prefixes, no visible \\n.\n"
 )
 
 SYSTEM_PROMPTS = {"en": SYSTEM_PROMPT_EN, "ru": SYSTEM_PROMPT_RU}
 
 FALLBACKS = {
-    "en": "Turn complete.\nstanding by.\nNext — your move.",
-    "ru": "Турн закончен.\nготовы дальше.\nДальше — жду следующий шаг.",
+    "en": "Turn ended.\nNo summary captured.\nProvider chain unavailable.",
+    "ru": "Турн закончен.\nСаммари не получено.\nЦепочка провайдеров недоступна.",
 }
 
 
@@ -269,8 +273,8 @@ def fallback_summary(assistant_msg: str, lang: str = "en") -> str:
     if len(first) > 110:
         first = first[:107].rstrip() + "..."
     if lang == "ru":
-        return f"{first}\nидём дальше.\nДальше — жду следующий шаг."
-    return f"{first}\nstanding by.\nNext — your move."
+        return f"{first}\nСаммари по fallback.\nLLM-провайдер не ответил."
+    return f"{first}\nFallback summary.\nLLM provider did not reply."
 
 
 def normalize_summary(text: str) -> tuple[str, str, str]:
@@ -299,7 +303,10 @@ def notify(notify_cfg: dict, agent: str, repo: str, line1: str, line2: str, line
     title = f"{title_prefix} · {repo}" if repo else title_prefix
     sound = notify_cfg.get("attention_sound" if attention else "sound", "Glass")
     sender = notify_cfg.get("sender") or "com.example.aimemory"
-    message = (line1 + ("\n" + line3 if line3 else "")).strip()
+    # Phrase 1 (main action) is the most informative — make it the bold subtitle.
+    # Phrases 2 and 3 (detail, status) flow into the message body.
+    body_parts = [p for p in (line2, line3) if p]
+    message = "\n".join(body_parts) if body_parts else line1
     args = [
         "terminal-notifier",
         "-title", title,
@@ -308,8 +315,8 @@ def notify(notify_cfg: dict, agent: str, repo: str, line1: str, line2: str, line
         "-sender", sender,
         "-group", f"ai-memory-{agent}",
     ]
-    if line2:
-        args += ["-subtitle", line2]
+    if line1 and body_parts:
+        args += ["-subtitle", line1]
     try:
         subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as e:
@@ -463,7 +470,9 @@ def main() -> None:
             model=ev.get("model", ""),
         )
         if sid is not None:
-            had_error = int("Внимание" in line1)
+            # Error prefix in summary was removed; detect from raw assistant message.
+            had_error = int(any(s in (last_assistant or "").lower()
+                                for s in ("traceback", "error:", "exception:", "failed")))
             conn.execute(
                 "INSERT INTO turns(session_id, ts, summary, files_touched, tools_used, "
                 "git_diff_stat, had_error, provider) VALUES(?,?,?,?,?,?,?,?)",
