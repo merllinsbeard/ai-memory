@@ -18,6 +18,8 @@
 chain = ["openrouter-free", "anthropic-direct", "openrouter", "claude-haiku"]
 # Pro / OpenAI subscribers: uncomment to put codex-spark first in the chain.
 # chain = ["codex-spark", "openrouter-free", "anthropic-direct", "openrouter", "claude-haiku"]
+# Subscription-only setup (no API keys, slower): use "claude-haiku" first.
+# chain = ["claude-haiku", "openrouter-free", "anthropic-direct", "openrouter"]
 # Per-provider timeout. With the fast `claude -p` flags (no settings,
 # no tools) haiku finishes in ~9-10s for full prompts; 18s gives buffer.
 # anthropic-direct and openrouter respond in ~1-3s. Total budget cap is
@@ -39,7 +41,7 @@ attention_sound = "Tink"
 #   sips -s format icns my.png --out ~/Applications/AI\ Memory.app/Contents/Resources/AppIcon.icns
 # then bump mtime: touch ~/Applications/AI\ Memory.app)
 # Change to match the --bundle-id you passed to ./install
-sender = "com.example.aimemory"
+sender = "com.merlin.aimemory"
 throttle_sec = 30
 
 [provider.codex-spark]
