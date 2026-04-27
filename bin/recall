@@ -1,0 +1,100 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""SessionStart hook: emit a short markdown context block on stdout.
+
+Output is added by Claude/Codex as additional developer context. Keep it
+under ~400 tokens to avoid bloating every session.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import sys
+import tomllib
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = HOME / ".ai-memory"
+DB = ROOT / "memory.db"
+CONFIG = ROOT / "config.toml"
+
+
+def cfg() -> dict:
+    if not CONFIG.exists():
+        return {}
+    return tomllib.loads(CONFIG.read_text())
+
+
+def main() -> None:
+    if not DB.exists():
+        return
+    c = cfg().get("recall") or {}
+    n_sessions = int(c.get("recent_sessions", 3))
+    n_turns = int(c.get("recent_turns", 2))
+    max_chars = int(c.get("max_chars", 1500))
+    cwd = os.getcwd()
+
+    try:
+        conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return
+
+    proj = conn.execute(
+        "SELECT id, repo_name, last_seen FROM projects WHERE cwd=?", (cwd,)
+    ).fetchone()
+    if not proj:
+        # nothing yet for this cwd; skip rather than emit noise
+        conn.close()
+        return
+    proj_id, repo_name, last_seen = proj
+
+    sessions = conn.execute(
+        "SELECT agent, started_at, summary, git_branch FROM sessions "
+        "WHERE project_id=? AND COALESCE(summary,'') <> '' "
+        "ORDER BY COALESCE(ended_at, started_at) DESC LIMIT ?",
+        (proj_id, n_sessions),
+    ).fetchall()
+
+    turns = conn.execute(
+        "SELECT t.ts, t.summary, s.agent FROM turns t "
+        "JOIN sessions s ON s.id=t.session_id "
+        "WHERE s.project_id=? ORDER BY t.ts DESC LIMIT ?",
+        (proj_id, n_turns),
+    ).fetchall()
+    conn.close()
+
+    if not sessions and not turns:
+        return
+
+    out: list[str] = []
+    out.append("## Recent context (memory.db)")
+    out.append("")
+    out.append(f"Project: {repo_name or Path(cwd).name} · last seen {(last_seen or '')[:16]}")
+    out.append("")
+    if sessions:
+        out.append(f"Last {len(sessions)} sessions:")
+        for agent, started, summary, branch in sessions:
+            ts = (started or "")[:16].replace("T", " ")
+            br = f" {branch}" if branch else ""
+            out.append(f"- `{ts}` [{agent}{br}] — {summary.splitlines()[0][:140]}")
+        out.append("")
+    if turns:
+        out.append(f"Last {len(turns)} turns:")
+        for ts, summary, agent in turns:
+            ts_s = (ts or "")[:16].replace("T", " ")
+            first = (summary or "").splitlines()[0][:140]
+            out.append(f"- `{ts_s}` [{agent}] {first}")
+        out.append("")
+    out.append('Tip: deeper recall via Bash → `mem search "<query>"` or `mem recent`.')
+
+    text = "\n".join(out)
+    if len(text) > max_chars:
+        text = text[:max_chars].rstrip() + "\n…"
+    print(text)
+
+
+if __name__ == "__main__":
+    main()

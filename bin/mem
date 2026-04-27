@@ -1,0 +1,223 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["typer"]
+# ///
+"""mem — CLI for the unified ai-memory store.
+
+Commands:
+  recent [-n N]          Last N turns across all sessions.
+  search QUERY [-n N]    FTS5 search across sessions and turns.
+  project [PATH] [-n N]  Sessions for a given cwd (default: pwd).
+  session SOURCE_ID      Detail for a single session by source id.
+  stats                  Row counts and per-day histogram.
+  export [--since 7d]    Markdown export.
+  provider [NAME]        Show / set primary summary provider.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import re
+import sqlite3
+import sys
+import tomllib
+from pathlib import Path
+
+import typer
+
+HOME = Path.home()
+ROOT = HOME / ".ai-memory"
+DB = ROOT / "memory.db"
+CONFIG = ROOT / "config.toml"
+
+app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
+
+
+def _conn(readonly: bool = True) -> sqlite3.Connection:
+    if not DB.exists():
+        typer.echo("memory.db missing — run `collect --bootstrap`.", err=True)
+        raise typer.Exit(1)
+    if readonly:
+        return sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10.0)
+    return sqlite3.connect(DB, timeout=10.0)
+
+
+def _parse_since(s: str) -> dt.datetime:
+    m = re.match(r"^(\d+)([dhm])$", s)
+    now = dt.datetime.now(dt.timezone.utc)
+    if not m:
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    n, unit = int(m.group(1)), m.group(2)
+    delta = {"d": dt.timedelta(days=n), "h": dt.timedelta(hours=n), "m": dt.timedelta(minutes=n)}[unit]
+    return now - delta
+
+
+@app.command()
+def recent(n: int = typer.Option(20, "-n", "--limit"), agent: str | None = typer.Option(None)):
+    """Last N turns across all sessions."""
+    c = _conn()
+    args: tuple = ()
+    where = ""
+    if agent:
+        where = "WHERE s.agent=?"
+        args = (agent,)
+    sql = (
+        "SELECT t.ts, s.agent, p.repo_name, t.summary, t.provider "
+        "FROM turns t JOIN sessions s ON s.id=t.session_id "
+        "LEFT JOIN projects p ON p.id=s.project_id "
+        f"{where} ORDER BY t.ts DESC LIMIT ?"
+    )
+    rows = c.execute(sql, (*args, n)).fetchall()
+    for ts, ag, repo, summary, provider in rows:
+        first = (summary or "").split("\n", 1)[0]
+        typer.echo(f"{ts[:19]:<19}  [{ag:<6}] {repo or '-':<24}  ({provider or '-'})  {first}")
+
+
+@app.command()
+def search(query: str, n: int = typer.Option(15, "-n", "--limit")):
+    """FTS5 search across sessions and turns."""
+    c = _conn()
+    typer.echo(typer.style("\n— Sessions —", fg="cyan"))
+    rows = c.execute(
+        "SELECT s.agent, s.started_at, p.repo_name, snippet(sessions_fts, 0, '[', ']', '…', 12), s.summary "
+        "FROM sessions_fts f JOIN sessions s ON s.id=f.rowid "
+        "LEFT JOIN projects p ON p.id=s.project_id "
+        "WHERE sessions_fts MATCH ? ORDER BY s.started_at DESC LIMIT ?",
+        (query, n),
+    ).fetchall()
+    if not rows:
+        typer.echo("(no matches)")
+    for agent, started, repo, snip, summary in rows:
+        typer.echo(f"{(started or '')[:19]:<19}  [{agent:<6}] {repo or '-':<24}  {snip or summary or ''}")
+
+    typer.echo(typer.style("\n— Turns —", fg="cyan"))
+    rows = c.execute(
+        "SELECT t.ts, s.agent, p.repo_name, snippet(turns_fts, 0, '[', ']', '…', 12) "
+        "FROM turns_fts f JOIN turns t ON t.id=f.rowid "
+        "JOIN sessions s ON s.id=t.session_id "
+        "LEFT JOIN projects p ON p.id=s.project_id "
+        "WHERE turns_fts MATCH ? ORDER BY t.ts DESC LIMIT ?",
+        (query, n),
+    ).fetchall()
+    if not rows:
+        typer.echo("(no matches)")
+    for ts, agent, repo, snip in rows:
+        typer.echo(f"{ts[:19]:<19}  [{agent:<6}] {repo or '-':<24}  {snip}")
+
+
+@app.command()
+def project(path: str = typer.Argument(None), n: int = typer.Option(20, "-n", "--limit")):
+    """Sessions for a given cwd (default: pwd)."""
+    cwd = path or os.getcwd()
+    cwd = str(Path(cwd).resolve())
+    c = _conn()
+    proj = c.execute("SELECT id, repo_name, git_remote FROM projects WHERE cwd=?", (cwd,)).fetchone()
+    if not proj:
+        typer.echo(f"(no project record for {cwd})")
+        return
+    proj_id, repo, remote = proj
+    typer.echo(typer.style(f"{repo}  ·  {cwd}", fg="green"))
+    if remote:
+        typer.echo(f"remote: {remote}")
+    rows = c.execute(
+        "SELECT agent, started_at, summary, git_branch, message_count, model "
+        "FROM sessions WHERE project_id=? ORDER BY COALESCE(ended_at, started_at) DESC LIMIT ?",
+        (proj_id, n),
+    ).fetchall()
+    for agent, started, summary, branch, mc, model in rows:
+        first = (summary or "").splitlines()[0] if summary else ""
+        typer.echo(f"{(started or '')[:19]:<19}  [{agent:<6}] {branch or '-':<14} mc={mc or '-':<4} {model or '':<14} {first}")
+
+
+@app.command()
+def session(source_id: str):
+    """Detail for a single session by source id."""
+    c = _conn()
+    row = c.execute(
+        "SELECT s.agent, s.started_at, s.ended_at, s.model, s.git_branch, s.git_sha, "
+        "s.message_count, s.tokens_used, s.summary, s.first_prompt, s.transcript_path, p.repo_name, p.cwd "
+        "FROM sessions s LEFT JOIN projects p ON p.id=s.project_id "
+        "WHERE s.source_id=?",
+        (source_id,),
+    ).fetchone()
+    if not row:
+        typer.echo("(not found)")
+        return
+    keys = ("agent","started_at","ended_at","model","branch","sha","msgs","tokens","summary","first_prompt","transcript","repo","cwd")
+    for k, v in zip(keys, row):
+        typer.echo(f"{k:>14}: {v}")
+    rows = c.execute(
+        "SELECT ts, summary, provider FROM turns t JOIN sessions s ON s.id=t.session_id "
+        "WHERE s.source_id=? ORDER BY ts ASC", (source_id,)).fetchall()
+    if rows:
+        typer.echo(typer.style("\nturns:", fg="cyan"))
+        for ts, summary, provider in rows:
+            typer.echo(f"{ts[:19]} ({provider})\n{summary}\n")
+
+
+@app.command()
+def stats():
+    """Row counts and per-day histogram."""
+    c = _conn()
+    sessions = c.execute("SELECT agent, COUNT(*) FROM sessions GROUP BY agent").fetchall()
+    typer.echo(f"projects: {c.execute('SELECT COUNT(*) FROM projects').fetchone()[0]}")
+    for a, n in sessions:
+        typer.echo(f"sessions[{a}]: {n}")
+    typer.echo(f"turns:    {c.execute('SELECT COUNT(*) FROM turns').fetchone()[0]}")
+    typer.echo(f"prompts:  {c.execute('SELECT COUNT(*) FROM prompts').fetchone()[0]}")
+    typer.echo(f"db size:  {DB.stat().st_size // 1024} KB")
+    typer.echo(typer.style("\nturns last 7d:", fg="cyan"))
+    rows = c.execute(
+        "SELECT substr(ts,1,10) d, COUNT(*) FROM turns "
+        "WHERE ts >= datetime('now','-7 day') GROUP BY d ORDER BY d DESC"
+    ).fetchall()
+    for d, n in rows:
+        typer.echo(f"  {d}  {n}")
+
+
+@app.command()
+def export(since: str = typer.Option("7d", "--since"), agent: str | None = typer.Option(None)):
+    """Markdown export of recent activity."""
+    cutoff = _parse_since(since).isoformat(timespec="seconds")
+    c = _conn()
+    args: tuple = (cutoff,)
+    where = "WHERE COALESCE(ended_at, started_at) >= ?"
+    if agent:
+        where += " AND agent=?"
+        args = (cutoff, agent)
+    rows = c.execute(
+        "SELECT s.agent, s.started_at, p.repo_name, s.summary "
+        "FROM sessions s LEFT JOIN projects p ON p.id=s.project_id "
+        f"{where} ORDER BY s.started_at DESC", args).fetchall()
+    typer.echo(f"# ai-memory export · since {since}\n")
+    cur_repo = None
+    for agent, started, repo, summary in rows:
+        if repo != cur_repo:
+            cur_repo = repo
+            typer.echo(f"\n## {repo or '-'}\n")
+        typer.echo(f"- `{(started or '')[:16]}` [{agent}] {(summary or '').splitlines()[0]}")
+
+
+@app.command()
+def provider(name: str = typer.Argument(None)):
+    """Show or set primary summary provider."""
+    cfg = tomllib.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    summary = cfg.get("summary") or {}
+    if not name:
+        typer.echo(f"primary: {summary.get('primary')}")
+        typer.echo(f"chain:   {summary.get('chain')}")
+        typer.echo(f"timeout: {summary.get('timeout_sec')} sec")
+        return
+    # rewrite the primary key in config.toml (preserve rest)
+    text = CONFIG.read_text()
+    new = re.sub(r'(primary\s*=\s*")[^"]*(")', rf'\g<1>{name}\g<2>', text, count=1)
+    if new == text:
+        typer.echo("could not patch config.toml")
+        raise typer.Exit(1)
+    CONFIG.write_text(new)
+    typer.echo(f"primary set to: {name}")
+
+
+if __name__ == "__main__":
+    app()

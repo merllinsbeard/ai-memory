@@ -1,0 +1,500 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Stop hook for Claude Code and Codex.
+
+- Reads JSON event on stdin.
+- Detects agent (Claude vs Codex) from payload shape.
+- Throttles per session_id (default 30s).
+- Skips notification when running in headless mode (claude -p / codex exec).
+- Calls provider chain (codex-spark → claude-haiku → openrouter) for a
+  3-line summary.
+- Falls back to first sentence of last_assistant_message on chain failure.
+- Sends macOS notification via terminal-notifier.
+- Persists turn into ~/.ai-memory/memory.db.
+- Always exits 0 with `{}` on stdout (Codex Stop hook requirement).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = HOME / ".ai-memory"
+DB = ROOT / "memory.db"
+SCHEMA = ROOT / "bin" / "lib" / "schema.sql"
+STATE = ROOT / "state"
+LOGS = ROOT / "logs"
+LOGS.mkdir(parents=True, exist_ok=True)
+STATE.mkdir(parents=True, exist_ok=True)
+LOG = LOGS / "turn-end.log"
+CONFIG = ROOT / "config.toml"
+
+sys.path.insert(0, str(ROOT / "bin" / "lib"))
+from redact import redact  # type: ignore  # noqa: E402
+from transcript import extract_last_turn  # type: ignore  # noqa: E402
+from providers import summarize  # type: ignore  # noqa: E402
+
+
+SYSTEM_PROMPT_RU = (
+    "Ты пишешь короткое уведомление в момент когда AI-агент закончил отвечать.\n"
+    "Верни ровно три фразы, каждую на отдельной физической строке (нажми Enter между фразами). "
+    "Не пиши символы переноса строки буквами (\\n, /n, <br>) — только настоящий перевод строки.\n"
+    "Фраза 1: что сделал в прошедшем времени, до 60 символов, конкретика — файлы, команды, числа.\n"
+    "Фраза 2: позитивная микро-фраза до 50 символов, тон тренера — каждый раз другая, никогда не повторяй.\n"
+    "Фраза 3: Дальше — что предлагаешь следующим шагом, императив, до 70 символов.\n\n"
+    "Правила:\n"
+    "- Все три фразы только на русском языке — никаких английских слов.\n"
+    "- Без markdown, без emoji, без кавычек, без вводных.\n"
+    "- Прошедшее время в фразе 1, императив в фразе 3.\n"
+    "- Если была ошибка — фраза 1 начинается с \"Внимание:\", фраза 2 = \"разберёмся\", фраза 3 = что чинить.\n"
+    "- Если последний турн = только вопрос пользователю, формат: фраза 1 \"Спрашиваю: <вопрос>\", фраза 2 \"жду ответа\", фраза 3 пустая.\n"
+    "- Не копируй формулировки из инструкции выше — придумывай свои.\n"
+    "Никогда не упоминай себя (я, ассистент). Пиши как тренер, который рад прогрессу.\n"
+    "Верни ровно три фразы, без обрамляющих кавычек, без префиксов \"Фраза 1:\", без видимых \\n.\n"
+)
+
+SYSTEM_PROMPT_EN = (
+    "You write a short notification at the moment an AI agent finished its turn.\n"
+    "Return exactly three phrases, each on its own physical line (press Enter between phrases). "
+    "Do not write newline escape sequences as letters (\\n, /n, <br>) — use real line breaks only.\n"
+    "Phrase 1: what was done, past tense, up to 60 chars, concrete — files, commands, numbers.\n"
+    "Phrase 2: a short reassuring beat up to 50 chars, coach tone — vary it every time, never repeat.\n"
+    "Phrase 3: Next — propose the next step, imperative, up to 70 chars.\n\n"
+    "Rules:\n"
+    "- All three phrases in English only — no mixing with other languages.\n"
+    "- No markdown, no emoji, no quotes, no preambles.\n"
+    "- Past tense in phrase 1, imperative in phrase 3.\n"
+    "- If there was an error: phrase 1 starts with \"Heads up:\", phrase 2 = \"we'll sort it\", phrase 3 = what to fix.\n"
+    "- If the last turn was just a question to the user, format: phrase 1 \"Asking: <question>\", phrase 2 \"waiting for reply\", phrase 3 empty.\n"
+    "- Never copy wording from these instructions verbatim.\n"
+    "Never refer to yourself (I, the assistant). Write like a coach who is glad about progress.\n"
+    "Return exactly three phrases, without surrounding quotes, without \"Phrase 1:\" prefixes, without visible \\n.\n"
+)
+
+SYSTEM_PROMPTS = {"en": SYSTEM_PROMPT_EN, "ru": SYSTEM_PROMPT_RU}
+
+FALLBACKS = {
+    "en": "Turn complete.\nstanding by.\nNext — your move.",
+    "ru": "Турн закончен.\nготовы дальше.\nДальше — жду следующий шаг.",
+}
+
+
+def get_language(cfg: dict) -> str:
+    """Return 'en' or 'ru'. Env override AI_MEMORY_LANG wins over config."""
+    env = (os.environ.get("AI_MEMORY_LANG") or "").strip().lower()
+    if env in SYSTEM_PROMPTS:
+        return env
+    lang = (cfg.get("summary") or {}).get("language", "en")
+    return lang if lang in SYSTEM_PROMPTS else "en"
+
+
+def log(msg: str) -> None:
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"{dt.datetime.now().isoformat(timespec='seconds')}\t{msg}\n")
+
+
+def emit_codex_ok() -> None:
+    """Codex Stop hook requires JSON on stdout when exiting 0."""
+    sys.stdout.write("{}\n")
+    sys.stdout.flush()
+
+
+def safe_exit(code: int = 0) -> None:
+    try:
+        emit_codex_ok()
+    except Exception:
+        pass
+    sys.exit(code)
+
+
+def load_cfg() -> dict:
+    if not CONFIG.exists():
+        return {}
+    return tomllib.loads(CONFIG.read_text())
+
+
+def parse_event() -> dict | None:
+    try:
+        raw = sys.stdin.read()
+    except Exception:
+        return None
+    if not raw or not raw.strip():
+        return None
+    try:
+        d = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+    # Prefer explicit schema hints when upstream sets them. Claude Code emits
+    # `hook_event_name`; Codex emits `event` or `turn_id`. Fall back to
+    # heuristics for back-compat with older versions.
+    agent = None
+    if isinstance(d.get("hook_event_name"), str):
+        agent = "claude"
+    elif isinstance(d.get("event"), str) and "turn" in d["event"].lower():
+        agent = "codex"
+    elif "turn_id" in d:
+        agent = "codex"
+    elif "last_assistant_message" in d or "stop_hook_active" in d:
+        agent = "codex"
+    elif "session_id" in d or "transcript_path" in d:
+        agent = "claude"
+    else:
+        # Unknown payload shape — log keys (not values, to avoid leaking
+        # session content) so we can spot upstream schema drift.
+        keys = ",".join(sorted(d.keys())[:12]) if isinstance(d, dict) else "<not-dict>"
+        log(f"unknown-payload\tkeys={keys}")
+        agent = "claude"  # safest default; claude path is more lenient
+
+    return {
+        "agent": agent,
+        "session_id": d.get("session_id") or d.get("turn_id") or "",
+        "transcript_path": d.get("transcript_path") or "",
+        "cwd": d.get("cwd") or os.getcwd(),
+        "model": d.get("model") or "",
+        "last_assistant_message": d.get("last_assistant_message") or "",
+        "raw": d,
+    }
+
+
+def is_headless(ev: dict) -> bool:
+    """True if running under `claude -p` / `codex exec` (non-interactive).
+
+    Inspect only the parent process executable name, not the full
+    command line — long shell `-c` invocations may contain unrelated
+    substrings like ' -p ' or 'codex exec' that would yield false
+    positives.
+    """
+    try:
+        ppid = os.getppid()
+        for _ in range(6):
+            try:
+                cmd = subprocess.check_output(
+                    ["ps", "-o", "args=", "-p", str(ppid)],
+                    text=True, stderr=subprocess.DEVNULL,
+                ).strip()
+            except Exception:
+                break
+            tokens = cmd.split()
+            if tokens:
+                argv0 = tokens[0]
+                base = os.path.basename(argv0).lower()
+                rest_args = [t.lower() for t in tokens[1:]]
+                # Only judge headless when the parent IS claude or codex.
+                if base in ("claude", "claude-code", "claude-tui"):
+                    if "-p" in rest_args or "--print" in rest_args:
+                        return True
+                    # interactive claude — explicitly NOT headless
+                    return False
+                if base == "codex":
+                    if "exec" in rest_args:
+                        return True
+                    return False
+                # Skip shells/wrappers and walk up
+            try:
+                pp = subprocess.check_output(
+                    ["ps", "-o", "ppid=", "-p", str(ppid)],
+                    text=True, stderr=subprocess.DEVNULL,
+                ).strip()
+                ppid = int(pp)
+            except Exception:
+                break
+            if ppid <= 1:
+                break
+    except Exception:
+        pass
+    return False
+
+
+def throttled(session_id: str, throttle_sec: int) -> bool:
+    if not session_id:
+        return False
+    f = STATE / f"last-notify-{re.sub(r'[^a-zA-Z0-9_-]', '_', session_id)}"
+    now = time.time()
+    if f.exists():
+        if (now - f.stat().st_mtime) < throttle_sec:
+            return True
+    f.touch()
+    return False
+
+
+def cached_summary(session_id: str, content_hash: str) -> str | None:
+    f = STATE / f"last-summary-{re.sub(r'[^a-zA-Z0-9_-]', '_', session_id)}"
+    if not f.exists():
+        return None
+    try:
+        d = json.loads(f.read_text())
+    except Exception:
+        return None
+    if d.get("hash") == content_hash and d.get("text"):
+        return d["text"]
+    return None
+
+
+def write_summary_cache(session_id: str, content_hash: str, text: str, provider: str) -> None:
+    f = STATE / f"last-summary-{re.sub(r'[^a-zA-Z0-9_-]', '_', session_id)}"
+    try:
+        f.write_text(json.dumps({"hash": content_hash, "text": text, "provider": provider, "ts": time.time()}))
+    except OSError:
+        pass
+
+
+def git_context(cwd: str) -> tuple[str, str]:
+    def run(args):
+        try:
+            return subprocess.check_output(args, cwd=cwd, stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
+        except Exception:
+            return ""
+    return run(["git", "rev-parse", "--abbrev-ref", "HEAD"]), run(["git", "diff", "--shortstat"])
+
+
+def fallback_summary(assistant_msg: str, lang: str = "en") -> str:
+    if not assistant_msg:
+        return FALLBACKS.get(lang, FALLBACKS["en"])
+    first = re.split(r"(?<=[.!?])\s+", assistant_msg.strip(), maxsplit=1)[0]
+    first = first.strip().replace("\n", " ")
+    if len(first) > 110:
+        first = first[:107].rstrip() + "..."
+    if lang == "ru":
+        return f"{first}\nидём дальше.\nДальше — жду следующий шаг."
+    return f"{first}\nstanding by.\nNext — your move."
+
+
+def normalize_summary(text: str) -> tuple[str, str, str]:
+    """Return (line1, line2, line3) — pad if needed."""
+    # Convert literal "\n", "/n", "<br>" the LLM may emit into real newlines
+    # before splitting, so they never reach the notification message.
+    text = text.replace("\\n", "\n").replace("/n", "\n")
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    lines = [l.strip().strip('"').strip() for l in text.replace("\r", "").split("\n") if l.strip()]
+    while len(lines) < 3:
+        lines.append("")
+    line1 = lines[0][:140]
+    line2 = lines[1][:120]
+    line3 = lines[2][:140]
+    prefix = r"^(строка|фраза|phrase|line)\s*{n}\s*[:\-—]\s*"
+    line1 = re.sub(prefix.format(n=1), "", line1, flags=re.IGNORECASE)
+    line2 = re.sub(prefix.format(n=2), "", line2, flags=re.IGNORECASE)
+    line3 = re.sub(prefix.format(n=3), "", line3, flags=re.IGNORECASE)
+    return line1, line2, line3
+
+
+def notify(notify_cfg: dict, agent: str, repo: str, line1: str, line2: str, line3: str, *, attention: bool = False) -> None:
+    if not shutil.which("terminal-notifier"):
+        return
+    title_prefix = notify_cfg.get(f"title_prefix_{agent}", agent.title())
+    title = f"{title_prefix} · {repo}" if repo else title_prefix
+    sound = notify_cfg.get("attention_sound" if attention else "sound", "Glass")
+    sender = notify_cfg.get("sender") or "com.example.aimemory"
+    message = (line1 + ("\n" + line3 if line3 else "")).strip()
+    args = [
+        "terminal-notifier",
+        "-title", title,
+        "-message", message or "(empty)",
+        "-sound", sound,
+        "-sender", sender,
+        "-group", f"ai-memory-{agent}",
+    ]
+    if line2:
+        args += ["-subtitle", line2]
+    try:
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        log(f"notify-fail\t{e}")
+
+
+def db_conn() -> sqlite3.Connection:
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB, timeout=10.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(SCHEMA.read_text())
+    return conn
+
+
+def upsert_session_local(conn: sqlite3.Connection, *, agent: str, session_id: str, cwd: str,
+                         transcript_path: str, model: str) -> int | None:
+    """Ensure a sessions row exists for this turn so turn FK works."""
+    if not session_id:
+        return None
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    repo = Path(cwd).name if cwd else None
+    cur = conn.execute("SELECT id FROM projects WHERE cwd=?", (cwd,))
+    row = cur.fetchone()
+    if row:
+        proj_id = row[0]
+        conn.execute("UPDATE projects SET last_seen=? WHERE id=?", (now, proj_id))
+    else:
+        cur = conn.execute(
+            "INSERT INTO projects(cwd, repo_name, first_seen, last_seen) VALUES(?,?,?,?)",
+            (cwd or "<unknown>", repo, now, now),
+        )
+        proj_id = int(cur.lastrowid)
+    cur = conn.execute("SELECT id FROM sessions WHERE agent=? AND source_id=?", (agent, session_id))
+    row = cur.fetchone()
+    if row:
+        conn.execute("UPDATE sessions SET ended_at=?, project_id=COALESCE(project_id,?), model=COALESCE(NULLIF(?,''), model), transcript_path=COALESCE(NULLIF(?,''), transcript_path) WHERE id=?",
+                     (now, proj_id, model, transcript_path, row[0]))
+        return int(row[0])
+    cur = conn.execute(
+        "INSERT INTO sessions(agent, source_id, project_id, started_at, ended_at, transcript_path, model, imported_at) VALUES(?,?,?,?,?,?,?,?)",
+        (agent, session_id, proj_id, now, now, transcript_path or None, model or None, now),
+    )
+    return int(cur.lastrowid)
+
+
+def main() -> None:
+    ev = parse_event()
+    if not ev:
+        safe_exit(0)
+
+    cfg = load_cfg()
+    notify_cfg = cfg.get("notify") or {}
+    throttle_sec = int(notify_cfg.get("throttle_sec", 30))
+
+    headless = is_headless(ev)
+    session_id = ev["session_id"]
+    cwd = ev["cwd"]
+    repo = Path(cwd).name if cwd else ""
+
+    # Pull last assistant text
+    last_assistant = ev.get("last_assistant_message") or ""
+    last_user = ""
+    tools: list[str] = []
+    files: list[str] = []
+    transcript = ev.get("transcript_path") or ""
+    if not last_assistant or not last_user:
+        if transcript:
+            try:
+                t = extract_last_turn(transcript)
+                if not last_assistant:
+                    last_assistant = t.get("assistant") or ""
+                last_user = t.get("user") or ""
+                tools = t.get("tools") or []
+                files = t.get("files") or []
+            except Exception as e:
+                log(f"transcript-parse-fail\t{e}")
+
+    # Skip if there's nothing meaningful
+    if not last_assistant.strip() and not tools:
+        log(f"skip-empty\tsession={session_id}")
+        safe_exit(0)
+
+    # Cache hit → reuse
+    content_hash = hashlib.sha256(
+        (last_assistant + "\n" + last_user + "\n" + ",".join(tools)).encode()
+    ).hexdigest()[:16]
+
+    summary_text: str | None = cached_summary(session_id, content_hash)
+    provider_used = "cache" if summary_text else None
+
+    # Throttle (after cache check so we still serve cached value)
+    skip_notify = False
+    if throttled(session_id, throttle_sec):
+        skip_notify = True
+
+    if summary_text is None:
+        branch, diff_stat = git_context(cwd)
+        lang = get_language(cfg)
+        if lang == "ru":
+            user_payload = (
+                f"cwd: {cwd}\n"
+                f"repo: {repo} (branch {branch or '-'})\n"
+                f"diff: {diff_stat or '-'}\n"
+                f"последний промпт: {(last_user or '').strip()[:600]}\n"
+                f"последний ответ: {last_assistant.strip()[:1800]}\n"
+                f"инструменты: {', '.join(tools[:8]) or '-'}\n"
+            )
+        else:
+            user_payload = (
+                f"cwd: {cwd}\n"
+                f"repo: {repo} (branch {branch or '-'})\n"
+                f"diff: {diff_stat or '-'}\n"
+                f"last user prompt: {(last_user or '').strip()[:600]}\n"
+                f"last assistant reply: {last_assistant.strip()[:1800]}\n"
+                f"tools used: {', '.join(tools[:8]) or '-'}\n"
+            )
+        try:
+            t0 = time.time()
+            res = summarize(SYSTEM_PROMPTS[lang], user_payload, budget_sec=22)
+            log(f"summarize-elapsed\t{time.time()-t0:.2f}s\tprov={res.provider if res else 'none'}")
+        except Exception as e:
+            log(f"summarize-exception\t{e}")
+            res = None
+        if res:
+            summary_text = res.text
+            provider_used = res.provider
+        else:
+            summary_text = fallback_summary(last_assistant, lang)
+            provider_used = "fallback"
+        write_summary_cache(session_id, content_hash, summary_text, provider_used)
+
+    line1, line2, line3 = normalize_summary(summary_text)
+
+    if not headless and not skip_notify:
+        notify(notify_cfg, ev["agent"], repo, line1, line2, line3)
+        try:
+            with open("/dev/tty", "w") as t:
+                t.write("\a")
+        except Exception:
+            pass
+
+    # Persist turn (always, even headless)
+    try:
+        conn = db_conn()
+        sid = upsert_session_local(
+            conn,
+            agent=ev["agent"],
+            session_id=session_id,
+            cwd=cwd,
+            transcript_path=transcript,
+            model=ev.get("model", ""),
+        )
+        if sid is not None:
+            had_error = int("Внимание" in line1)
+            conn.execute(
+                "INSERT INTO turns(session_id, ts, summary, files_touched, tools_used, "
+                "git_diff_stat, had_error, provider) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    sid,
+                    dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                    "\n".join([line1, line2, line3]).strip(),
+                    json.dumps(files[:30]),
+                    json.dumps(tools[:30]),
+                    git_context(cwd)[1] or None,
+                    had_error,
+                    provider_used,
+                ),
+            )
+            conn.commit()
+        conn.close()
+    except Exception as e:
+        log(f"db-write-fail\t{e}")
+
+    log(
+        f"ok\tagent={ev['agent']}\tsession={session_id}\tprovider={provider_used}"
+        f"\theadless={int(headless)}\tthrottled={int(skip_notify)}"
+    )
+    safe_exit(0)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        log(f"FATAL\t{e}")
+        safe_exit(0)

@@ -1,0 +1,33 @@
+#!/bin/zsh
+# Claude Notification hook → "agent needs your attention"
+set -u
+cfg="$HOME/.ai-memory/config.toml"
+lang=$(grep -m1 '^\s*language\s*=' "$cfg" 2>/dev/null | sed 's/.*=\s*"\(.*\)".*/\1/')
+sender=$(grep -m1 '^\s*sender\s*=' "$cfg" 2>/dev/null | sed 's/.*=\s*"\(.*\)".*/\1/')
+[ -z "$sender" ] && sender="com.example.aimemory"
+
+input="$(cat 2>/dev/null || true)"
+if [ "$lang" = "ru" ]; then
+  default_msg="Жду внимания"
+  subtitle="нужно твоё внимание"
+else
+  default_msg="Waiting for your input"
+  subtitle="needs your attention"
+fi
+msg="$(printf '%s' "$input" | jq -r '.message // .reason // empty' 2>/dev/null)"
+[ -z "$msg" ] && msg="$default_msg"
+cwd="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)"
+repo="${cwd##*/}"
+title="${repo:+Claude · $repo}"
+[ -z "$title" ] && title="Claude waiting"
+
+if command -v terminal-notifier >/dev/null 2>&1; then
+  terminal-notifier \
+    -title "$title" \
+    -subtitle "$subtitle" \
+    -message "$msg" \
+    -sound Tink \
+    -sender "$sender" \
+    -group "ai-memory-attention" >/dev/null 2>&1 || true
+fi
+exit 0

@@ -1,0 +1,93 @@
+# ~/.ai-memory/config.toml
+# Override per-shell with env: AI_MEMORY_<PROVIDER>_MODEL, AI_MEMORY_LANG=en, etc.
+
+[summary]
+# Provider notes:
+#   openrouter-free  — meta-router that picks a healthy free OpenRouter model.
+#                      Only requires a free OPENROUTER_API_KEY signup. Default
+#                      first-stop so a fresh install works without any paid
+#                      keys. Free tier: 20 req/min, 50 req/day (1000/day after
+#                      a $10 lifetime credit).
+#   anthropic-direct — fastest (~1-2s) but needs ANTHROPIC_API_KEY env var.
+#                      Highest summary quality.
+#   openrouter       — paid OR routing. Needs OPENROUTER_API_KEY + credit.
+#   claude-haiku     — uses `claude -p`, works with subscription, slow (6-12s)
+#                      because of plugin/CLAUDE.md/skill loading. Last resort.
+#   codex-spark      — Pro/OpenAI users only. NOT in default chain — uncomment
+#                      the chain line below to enable.
+chain = ["openrouter-free", "anthropic-direct", "openrouter", "claude-haiku"]
+# Pro / OpenAI subscribers: uncomment to put codex-spark first in the chain.
+# chain = ["codex-spark", "openrouter-free", "anthropic-direct", "openrouter", "claude-haiku"]
+# Per-provider timeout. With the fast `claude -p` flags (no settings,
+# no tools) haiku finishes in ~9-10s for full prompts; 18s gives buffer.
+# anthropic-direct and openrouter respond in ~1-3s. Total budget cap is
+# enforced in notify-turn-end (22s); Stop hook timeout is 30s so there
+# is room for db writes and notification dispatch.
+timeout_sec = 18
+# UI language for summaries: "en" (default) or "ru".
+language = "ru"
+
+[notify]
+# title prefix per agent
+title_prefix_claude = "Claude"
+title_prefix_codex  = "Codex"
+sound = "Glass"
+attention_sound = "Tink"
+# Custom app bundle ~/Applications/AI Memory.app holds the icon. Swap
+# the icon by replacing ~/Applications/AI Memory.app/Contents/Resources/AppIcon.icns
+# (regenerate from a PNG via:
+#   sips -s format icns my.png --out ~/Applications/AI\ Memory.app/Contents/Resources/AppIcon.icns
+# then bump mtime: touch ~/Applications/AI\ Memory.app)
+# Change to match the --bundle-id you passed to ./install
+sender = "com.example.aimemory"
+throttle_sec = 30
+
+[provider.codex-spark]
+command = "codex"
+# Fast disables: codex_hooks (avoid recursion), memories, multi_agent,
+# shell_snapshot. Keeps unified_exec disabled so summaries don't trigger
+# a sandbox spawn. Read-only sandbox just in case.
+args = [
+  "exec",
+  "-m", "gpt-5.4-spark",
+  "--skip-git-repo-check",
+  "-s", "read-only",
+  "--disable", "codex_hooks",
+  "--disable", "memories",
+  "--disable", "multi_agent",
+  "--disable", "shell_snapshot",
+]
+
+[provider.claude-haiku]
+command = "claude"
+# --setting-sources "" --tools ""  drops plugin/CLAUDE.md/skill loading
+# and brings end-to-end latency from ~22s to ~6-10s (subscription auth).
+# Update when Anthropic releases a newer Haiku; override via AI_MEMORY_CLAUDE_HAIKU_MODEL env
+args = ["-p", "--setting-sources", "", "--tools", "", "--model", "claude-haiku-4-5"]
+# system prompt is added via --append-system-prompt at runtime
+
+[provider.openrouter]
+endpoint = "https://openrouter.ai/api/v1/chat/completions"
+api_key_env = "OPENROUTER_API_KEY"
+model = "anthropic/claude-haiku-4.5"
+
+[provider.openrouter-free]
+# OpenRouter's "openrouter/free" meta-router auto-selects a healthy free
+# model (gpt-oss, glm, gemma, nemotron, etc.) so this entry survives the
+# weeks-to-months churn of individual :free model ids. Free signup gives
+# you a key — no credit card required for the basic 50 req/day quota.
+endpoint = "https://openrouter.ai/api/v1/chat/completions"
+api_key_env = "OPENROUTER_API_KEY"
+model = "openrouter/free"
+
+[provider.anthropic-direct]
+endpoint = "https://api.anthropic.com/v1/messages"
+api_key_env = "ANTHROPIC_API_KEY"
+# Update when Anthropic releases a newer Haiku; override via AI_MEMORY_ANTHROPIC_DIRECT_MODEL env
+model = "claude-haiku-4-5"
+max_tokens = 220
+
+[recall]
+recent_sessions = 3
+recent_turns = 2
+max_chars = 1500

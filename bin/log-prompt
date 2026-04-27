@@ -1,0 +1,84 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""UserPromptSubmit hook: append redacted prompt to memory.db."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = HOME / ".ai-memory"
+DB = ROOT / "memory.db"
+SCHEMA = ROOT / "bin" / "lib" / "schema.sql"
+LOGS = ROOT / "logs"
+LOGS.mkdir(parents=True, exist_ok=True)
+LOG = LOGS / "log-prompt.log"
+
+sys.path.insert(0, str(ROOT / "bin" / "lib"))
+from redact import redact  # type: ignore  # noqa: E402
+
+
+def log(msg: str) -> None:
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"{dt.datetime.now().isoformat(timespec='seconds')}\t{msg}\n")
+
+
+def emit_ok() -> None:
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    try:
+        raw = sys.stdin.read()
+    except Exception:
+        return
+    if not raw.strip():
+        return
+    try:
+        d = json.loads(raw)
+    except json.JSONDecodeError:
+        return
+    prompt = d.get("prompt") or ""
+    if not prompt:
+        return
+    cwd = d.get("cwd") or os.getcwd()
+    session_id = d.get("session_id") or d.get("turn_id") or ""
+    agent = "codex" if "turn_id" in d else "claude"
+    redacted = redact(prompt)[:8000]
+    try:
+        DB.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(DB, timeout=10.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(SCHEMA.read_text())
+        # link to session if exists
+        sid = None
+        if session_id:
+            row = conn.execute(
+                "SELECT id FROM sessions WHERE agent=? AND source_id=?",
+                (agent, session_id),
+            ).fetchone()
+            sid = row[0] if row else None
+        conn.execute(
+            "INSERT INTO prompts(session_id, ts, text, cwd, agent) VALUES(?,?,?,?,?)",
+            (sid, dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+             redacted, cwd, agent),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        log(f"db-fail\t{e}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        emit_ok()

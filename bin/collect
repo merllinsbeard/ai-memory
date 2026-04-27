@@ -1,0 +1,235 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Sync session metadata from Claude Code (sessions-index.json files) and
+Codex (state_5.sqlite::threads) into ~/.ai-memory/memory.db.
+
+Usage:
+  collect                # quick sync of recently changed sources (default)
+  collect --bootstrap    # full historical import (ignore mtime gating)
+  collect --quick        # alias for default
+  collect --stats        # print row counts
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+DB = HOME / ".ai-memory" / "memory.db"
+SCHEMA = HOME / ".ai-memory" / "bin" / "lib" / "schema.sql"
+LOG_DIR = HOME / ".ai-memory" / "logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+LOG = LOG_DIR / "collect.log"
+
+CLAUDE_PROJECTS = HOME / ".claude" / "projects"
+CODEX_STATE_DB = HOME / ".codex" / "state_5.sqlite"
+
+# import redact via sys.path
+sys.path.insert(0, str(HOME / ".ai-memory" / "bin" / "lib"))
+from redact import redact  # type: ignore  # noqa: E402
+
+QUICK_WINDOW_SEC = 7 * 24 * 3600  # only sync sources modified in last 7 days for --quick
+
+
+def log(msg: str) -> None:
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"{dt.datetime.now().isoformat(timespec='seconds')}\t{msg}\n")
+
+
+def db() -> sqlite3.Connection:
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB, timeout=30.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.executescript(SCHEMA.read_text())
+    return conn
+
+
+def upsert_project(conn: sqlite3.Connection, cwd: str, *, remote: str = "", repo: str = "") -> int:
+    if not cwd:
+        cwd = "<unknown>"
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    repo_name = repo or Path(cwd).name
+    cur = conn.execute("SELECT id FROM projects WHERE cwd=?", (cwd,))
+    row = cur.fetchone()
+    if row:
+        conn.execute("UPDATE projects SET last_seen=?, repo_name=COALESCE(NULLIF(?,''), repo_name), git_remote=COALESCE(NULLIF(?,''), git_remote) WHERE id=?",
+                     (now, repo_name, remote, row[0]))
+        return row[0]
+    cur = conn.execute(
+        "INSERT INTO projects(cwd, repo_name, git_remote, first_seen, last_seen) VALUES(?,?,?,?,?)",
+        (cwd, repo_name, remote or None, now, now),
+    )
+    return int(cur.lastrowid)
+
+
+def upsert_session(conn: sqlite3.Connection, **fields) -> None:
+    cols = list(fields.keys())
+    placeholders = ",".join("?" for _ in cols)
+    set_clause = ",".join(f"{c}=excluded.{c}" for c in cols if c not in ("agent", "source_id"))
+    sql = (
+        f"INSERT INTO sessions ({','.join(cols)}) VALUES ({placeholders}) "
+        f"ON CONFLICT(agent, source_id) DO UPDATE SET {set_clause}"
+    )
+    conn.execute(sql, [fields[c] for c in cols])
+
+
+def collect_claude(conn: sqlite3.Connection, *, bootstrap: bool) -> int:
+    if not CLAUDE_PROJECTS.exists():
+        return 0
+    now = time.time()
+    n = 0
+    for idx_file in CLAUDE_PROJECTS.glob("*/sessions-index.json"):
+        try:
+            if not bootstrap and (now - idx_file.stat().st_mtime) > QUICK_WINDOW_SEC:
+                # check if any entry is newer than what we have
+                pass
+            data = json.loads(idx_file.read_text(encoding="utf-8"))
+        except Exception as e:
+            log(f"claude-read-fail\t{idx_file}\t{e}")
+            continue
+        original_cwd = data.get("originalPath") or ""
+        proj_id = upsert_project(conn, original_cwd) if original_cwd else None
+        for entry in data.get("entries") or []:
+            session_id = entry.get("sessionId") or ""
+            if not session_id:
+                continue
+            transcript_path = entry.get("fullPath") or ""
+            cwd = entry.get("projectPath") or original_cwd or ""
+            this_proj = upsert_project(conn, cwd) if cwd else proj_id
+            first_p = redact(entry.get("firstPrompt") or "")[:500]
+            summary = redact(entry.get("summary") or "")[:1000]
+            mtime_ms = entry.get("fileMtime") or 0
+            ended = (
+                dt.datetime.fromtimestamp(mtime_ms / 1000, dt.timezone.utc).isoformat(timespec="seconds")
+                if mtime_ms else None
+            )
+            upsert_session(
+                conn,
+                agent="claude",
+                source_id=session_id,
+                project_id=this_proj,
+                summary=summary or None,
+                first_prompt=first_p or None,
+                git_branch=entry.get("gitBranch") or None,
+                git_sha=None,
+                model=None,
+                message_count=entry.get("messageCount"),
+                tokens_used=None,
+                started_at=entry.get("created"),
+                ended_at=entry.get("modified") or ended,
+                transcript_path=transcript_path or None,
+                archived=0,
+                imported_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            )
+            n += 1
+    return n
+
+
+def collect_codex(conn: sqlite3.Connection, *, bootstrap: bool) -> int:
+    if not CODEX_STATE_DB.exists():
+        return 0
+    n = 0
+    src = sqlite3.connect(f"file:{CODEX_STATE_DB}?mode=ro", uri=True, timeout=30.0)
+    src.row_factory = sqlite3.Row
+    try:
+        cur = src.execute(
+            "SELECT id, cwd, title, first_user_message, git_branch, git_sha, "
+            "git_origin_url, model, tokens_used, archived, "
+            "created_at_ms, updated_at_ms, rollout_path, source "
+            "FROM threads"
+        )
+        rows = cur.fetchall()
+    except sqlite3.Error as e:
+        log(f"codex-read-fail\t{e}")
+        src.close()
+        return 0
+    src.close()
+
+    cutoff_ms = (time.time() - QUICK_WINDOW_SEC) * 1000
+    for r in rows:
+        if not bootstrap and (r["updated_at_ms"] or 0) < cutoff_ms:
+            continue
+        cwd = r["cwd"] or ""
+        proj_id = upsert_project(conn, cwd, remote=r["git_origin_url"] or "") if cwd else None
+        first_p = redact(r["first_user_message"] or "")[:500]
+        title = redact(r["title"] or "")[:1000]
+        started = (
+            dt.datetime.fromtimestamp((r["created_at_ms"] or 0) / 1000, dt.timezone.utc).isoformat(timespec="seconds")
+            if r["created_at_ms"] else None
+        )
+        ended = (
+            dt.datetime.fromtimestamp((r["updated_at_ms"] or 0) / 1000, dt.timezone.utc).isoformat(timespec="seconds")
+            if r["updated_at_ms"] else None
+        )
+        upsert_session(
+            conn,
+            agent="codex",
+            source_id=r["id"],
+            project_id=proj_id,
+            summary=title or None,
+            first_prompt=first_p or None,
+            git_branch=r["git_branch"],
+            git_sha=r["git_sha"],
+            model=r["model"],
+            message_count=None,
+            tokens_used=r["tokens_used"],
+            started_at=started,
+            ended_at=ended,
+            transcript_path=r["rollout_path"],
+            archived=int(r["archived"] or 0),
+            imported_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        )
+        n += 1
+    return n
+
+
+def stats(conn: sqlite3.Connection) -> None:
+    rows = conn.execute("SELECT agent, COUNT(*) FROM sessions GROUP BY agent").fetchall()
+    total_p = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+    total_t = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
+    total_pr = conn.execute("SELECT COUNT(*) FROM prompts").fetchone()[0]
+    print(f"projects: {total_p}")
+    for agent, n in rows:
+        print(f"sessions[{agent}]: {n}")
+    print(f"turns: {total_t}")
+    print(f"prompts: {total_pr}")
+    print(f"db: {DB} ({DB.stat().st_size // 1024} KB)" if DB.exists() else "db: missing")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bootstrap", action="store_true", help="import full history")
+    ap.add_argument("--quick", action="store_true", help="default: sync recent only")
+    ap.add_argument("--stats", action="store_true")
+    args = ap.parse_args()
+
+    conn = db()
+    try:
+        if args.stats:
+            stats(conn)
+            return 0
+        bootstrap = bool(args.bootstrap)
+        n_c = collect_claude(conn, bootstrap=bootstrap)
+        n_x = collect_codex(conn, bootstrap=bootstrap)
+        conn.commit()
+        log(f"collect-ok\tclaude={n_c}\tcodex={n_x}\tbootstrap={bootstrap}")
+        if args.bootstrap or os.environ.get("AI_MEMORY_VERBOSE"):
+            print(f"synced: claude={n_c} codex={n_x}")
+    finally:
+        conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

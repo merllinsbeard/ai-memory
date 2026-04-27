@@ -1,0 +1,46 @@
+#!/bin/zsh
+# PostToolUse formatter for Write|Edit|apply_patch.
+# Reads the JSON event on stdin, extracts the file path, and runs the
+# appropriate formatter. Always exits 0; failures are silent.
+set -u
+
+raw="$(cat 2>/dev/null || true)"
+[ -z "$raw" ] && exit 0
+
+# Try several keys (Claude vs Codex shapes)
+f="$(printf '%s' "$raw" | jq -r '
+  .tool_response.filePath
+  // .tool_input.file_path
+  // .tool_input.path
+  // .tool_input.command
+  // empty' 2>/dev/null)"
+
+# For apply_patch (Codex), tool_input.command often holds a heredoc with paths.
+# As a cheap heuristic, pick the first ".+\\..+" from the command if no file_path is set.
+if [[ -z "${f}" ]]; then
+  f="$(printf '%s' "$raw" | jq -r '.tool_input.command // empty' 2>/dev/null \
+    | grep -oE '[A-Za-z0-9_./-]+\.(go|ts|tsx|js|jsx|json|css|md|py)' \
+    | head -n1 || true)"
+fi
+
+[[ -z "${f}" || ! -f "${f}" ]] && exit 0
+
+case "$f" in
+  *.go)
+    command -v gofmt >/dev/null 2>&1 && gofmt -w "$f" >/dev/null 2>&1 || true
+    ;;
+  *.ts|*.tsx|*.js|*.jsx|*.json|*.css|*.md)
+    if command -v prettier >/dev/null 2>&1; then
+      prettier --write "$f" >/dev/null 2>&1 || true
+    else
+      npx --yes --no-install prettier --write "$f" >/dev/null 2>&1 || true
+    fi
+    ;;
+  *.py)
+    if command -v ruff >/dev/null 2>&1; then
+      ruff format "$f" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+
+exit 0

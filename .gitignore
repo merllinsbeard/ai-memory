@@ -1,0 +1,12 @@
+# Runtime data — never tracked
+memory.db
+memory.db-*
+state/
+logs/
+.pytest_cache/
+__pycache__/
+*.pyc
+
+# Backups
+*.bak
+*.bak.*
